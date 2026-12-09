@@ -201,8 +201,13 @@ class TestPluginSourcePins:
         """requests.txt is web-app owned (plugin only reads); status.txt is
         plugin owned (web app only reads) — the pull-before-push doctrine."""
         code = self._code()
-        assert 'GAMEDATA_REQUESTS_PATH AFR_BASE "/" TITLE_ID "/game_data_requests.txt"' in code
-        assert 'GAMEDATA_STATUS_PATH  AFR_BASE "/" TITLE_ID "/game_data_status.txt"' in code
+        # M17: the GAMEDATA paths are runtime globals (per detected title id); the
+        # historical macro names are aliases onto them, and resolve_paths() builds
+        # the per-title filenames.
+        assert 'GAMEDATA_REQUESTS_PATH g_gamedata_requests_path' in code
+        assert 'g_gamedata_status_path' in code
+        assert '"%s/game_data_requests.txt"' in code
+        assert '"%s/game_data_status.txt"' in code
         # the plugin only ever APPENDS to status (never writes requests)
         req_def = code.find("GAMEDATA_REQUESTS_PATH")
         req_reads = code.find("sceKernelOpen(GAMEDATA_REQUESTS_PATH, O_RDONLY")
@@ -226,11 +231,11 @@ class TestPluginSourcePins:
         assert "g_extractor_state" in code
 
     def test_plugin_version_bumped(self):
-        assert '#define PLUGIN_VERSION "v0.8055"' in self._code()
+        assert '#define PLUGIN_VERSION "v0.8056"' in self._code()
 
     def test_toast_counts_six_flags(self):
         code = self._code()
-        assert "(%d/6 features ON)" in code
+        assert "(%d/7 features ON)" in code  # M17: 7th non-killswitch flag
         tail = code.split("enabled_count =")[1].split("memset")[0]
         assert "g_feature_game_data_extractor" in tail
 

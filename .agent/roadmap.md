@@ -647,3 +647,52 @@ enumeration (catalog-driven vs PSN-entitlement-gated — the first de-risking ta
 U2 creating NEW catalog entries (today we only update existing ones), U3 from-scratch
 bundle builders (the formats are deeply known; the builders are new), U4 UI
 touchpoints. Start with U1 (dump.cs + catalog reading) when scheduled.
+
+## M17 — Version-Agnostic Multi-Build Support (user request, 2026-12-09; the current feature) — ✅ FRAMEWORK SHIPPED in v0.8056-pipeline-0.5370-webapp-0.6.23 (Exp 296)
+**User request (verbatim):** "make this work with later versions of beat saber as well."
+**Scope (user, via clarification): all of the above** — (a) newer CUSA12878 game
+patches whose IL2CPP offsets shift, (b) other title IDs / regions (the plugin was
+hard-coded to CUSA12878), and (c) later PC beatmap formats on the pipeline side.
+**Approach (user): build the framework, no new build yet** — the plugin reads a
+per-build offset profile at runtime with CUSA12878@2.04 as the compiled-in default;
+the derivation process is tooled + documented so a new build plugs in via config
+with no recompile. No specific later build is in hand.
+
+**What shipped (the framework):**
+- **`game_profiles.json`** — the canonical per-build offset source of truth
+  (schema_version 1, `default_profile` = `CUSA12878@2.04`, one verified profile with
+  the real v2.04 RVAs + GOT slots + SceMoveData struct offsets, plus an ignored
+  `_example_template`; keys starting with `_` are never selected).
+- **Plugin (`main.cpp` v0.8056)** — at boot it reads `/app0/sce_sys/param.sfo`
+  (bounds-checked SFO parser) for `TITLE_ID` + `APP_VER`, resolves EVERY AFR path from
+  the detected title (falling back to `DEFAULT_TITLE_ID`=CUSA12878 /
+  `DEFAULT_GAME_VERSION`=2.04), then loads offsets from `game_profiles.json` by
+  selection score (exact `title@version` → title-only → `default_profile`). Every RVA
+  is validated non-zero and `< 0x8000000` (MAXRVA) before use; any miss keeps the
+  compiled `g_profile` defaults. Gated by **`enable_game_profiles`** (default ON);
+  OFF ⇒ pure compiled CUSA12878@2.04 behavior. **Zero regression** on stock builds:
+  resolved paths are byte-identical to the old constants, and the shipped profile's
+  offsets equal the compiled defaults, so deploying `game_profiles.json` is a
+  verifiable no-op there.
+- **Pipeline (`tools/full_custom_song_pipeline.py` v0.5370)** — `tools/game_profiles.py`
+  (load/select/validate helpers shared with the tests), `game_profiles.json` deploys
+  beside `features.json` via `--deploy-game-profiles` (and `--deploy-full`),
+  `DEFAULT_FEATURES` gains `enable_game_profiles`, default config title block gains a
+  `version`, and an unknown-beatmap-major guardrail warns on majors outside {2,3,4}.
+- **Dev tool** — `development/scripts/derive_game_profile.py` scaffolds a new
+  `<TITLE_ID>@<version>` profile from a build's `param.sfo` (placeholder offsets to
+  fill from the binary), with `--merge` / `--validate`.
+- **Webapp (0.6.23)** — the `enable_game_profiles` flag is surfaced across
+  `KNOWN_FLAGS` / `FLAG_ORDER` / descriptions; boot toast now "7/7 features ON".
+
+**To onboard a genuinely new build (the documented process):** run
+`derive_game_profile.py` against that build's `param.sfo` → fill the 5 RVAs
+(tmp_set_text / tmp_settext / MoveNext + the 2 GOT slots) found in that build's IL2CPP
+binary + the SceMoveData struct offsets → `--validate` → `--merge` into
+`game_profiles.json` → deploy. No plugin recompile. See the KB page
+[[version-agnostic-game-profiles]].
+
+**Remaining (when a real later build is available):** derive + verify one concrete
+later-patch / other-title profile against hardware (the framework is built but only the
+v2.04 profile is hardware-proven), and extend the pipeline's PC beatmap ingestion if a
+newer on-disk format than V4 appears.

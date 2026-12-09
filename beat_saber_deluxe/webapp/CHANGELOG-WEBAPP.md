@@ -5,6 +5,17 @@ It never re-implements conversion, deploy, or validation logic — every deploy 
 subprocess argv call to the pipeline (plan:
 `.agent/plans/web-app-song-conversion-pipeline-interface.md`).
 
+## 0.6.23 (2026-12-09)
+### Added — M17: the `enable_game_profiles` flag surfaced everywhere
+- **8th feature flag `enable_game_profiles`** (version-agnostic game profiles — the
+  plugin detects the running build and reads `game_profiles.json` for its IL2CPP
+  offsets instead of being hard-pinned to CUSA12878 v2.04). Added to `KNOWN_FLAGS`
+  (adapter → `DEFAULTS_TRUE` derives it), a full `FLAG_DESCRIPTIONS` entry
+  (server.py), the toast simulation's `FLAG_ORDER` + `FEATURE_FLAG_KEYS` (toast now
+  reads `N/7`), `TOAST_VERSION` → v0.8056, and the `index.html` static placeholder
+  (`7/7`). Mirrors the plugin's v0.8056 absent-file defaults and the pipeline's
+  `DEFAULT_FEATURES`.
+
 ## 0.6.22 (2026-10-25)
 ### Added — the Test Songs card: preview, download, MP3 (Exp 288)
 - **A dedicated Test Songs card in the Song Picker tab** (between the map-ID

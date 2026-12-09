@@ -1020,14 +1020,14 @@ class TestSongPreviewsFlagGating:
         main_cpp = os.path.join(PROJECT_ROOT, "src", "main.cpp")
         with open(main_cpp) as f:
             code = f.read()
-        assert "(%d/6 features ON)" in code
-        # every feature flag participates in the enabled_count sum (M11 added
-        # the 5th: enable_in_game_plugin_toggle)
+        assert "(%d/7 features ON)" in code  # M17 added the 7th: enable_game_profiles
+        # every feature flag participates in the enabled_count sum
         tail = code.split("enabled_count =")[1].split("memset")[0]
         for flag in ("g_feature_custom_song_replacements",
                      "g_feature_song_metadata_modification",
                      "g_feature_beatmap_mode_mapping",
                      "g_feature_song_previews",
                      "g_feature_in_game_plugin_toggle",
-                     "g_feature_game_data_extractor"):
+                     "g_feature_game_data_extractor",
+                     "g_feature_game_profiles"):
             assert flag in tail, f"{flag} missing from the toast enabled_count"

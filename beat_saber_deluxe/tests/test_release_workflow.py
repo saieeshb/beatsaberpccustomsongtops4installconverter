@@ -62,6 +62,7 @@ class TestFeaturesJsonSingleSource:
             "enable_song_previews": True,
             "enable_in_game_plugin_toggle": True,
             "enable_game_data_extractor": True,
+            "enable_game_profiles": True,
         }
         assert fp.DEFAULT_FEATURES == expected
 

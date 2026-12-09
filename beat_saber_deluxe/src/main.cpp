@@ -20,7 +20,7 @@
 #include <orbis/libkernel.h>
 #include <GoldHEN/Common.h>
 
-#define PLUGIN_VERSION "v0.8055"
+#define PLUGIN_VERSION "v0.8056"
 // Debug-variant indicator (Exp 278f, user request): the boot toast + the
 // log banner carry " DEBUG" when running the DEBUG=1 build (VERBOSE_LOG),
 // nothing for the release build — so logs and in-game toasts always show
@@ -31,14 +31,65 @@
 #define PLUGIN_VARIANT ""
 #endif
 #define AFR_BASE  "/data/GoldHEN/AFR"
-#define TITLE_ID "CUSA12878"
-#define LOG_PATH AFR_BASE "/" TITLE_ID "/bs_log.txt"
-#define CONFIG_PATH AFR_BASE "/" TITLE_ID "/redirects.json"
-#define FEATURES_PATH AFR_BASE "/" TITLE_ID "/features.json"
+
+// ── Version-agnostic build target (M17, Exp 296) ────────────────────────────
+// The plugin is no longer hard-pinned to CUSA12878 v2.04. At boot it detects
+// the running build (title id + version) from /app0/sce_sys/param.sfo and, when
+// enable_game_profiles is on, reads game_profiles.json from the AFR path to pick
+// the IL2CPP offsets for that build. These compiled-in DEFAULT_* values are the
+// hardware-proven CUSA12878 v2.04 target; they are used unchanged whenever
+// detection falls back, the flag is off, the file is absent, or no profile
+// matches — so existing CUSA12878 v2.04 setups behave EXACTLY as before.
+#define DEFAULT_TITLE_ID     "CUSA12878"
+#define DEFAULT_GAME_VERSION "2.04"
 #define MAX_REDIRECTS 256
 #define MAX_PATH 256
-#define METADATA_PATH AFR_BASE "/" TITLE_ID "/song_metadata.json"
 #define METADATA_MAX 128
+#define PARAM_SFO_PATH "/app0/sce_sys/param.sfo"
+#define PARAM_SFO_MAX  16384
+#define PROFILES_BUF_MAX 32768
+
+// Runtime AFR paths, resolved once at module_start from the detected title id.
+// Initialised to the compiled CUSA12878 strings so the default build's paths
+// are byte-identical to the pre-M17 compile-time macros.
+static char g_title_id[16]      = DEFAULT_TITLE_ID;
+static char g_game_version[24]  = DEFAULT_GAME_VERSION;
+static char g_afr_dir[96]       = AFR_BASE "/" DEFAULT_TITLE_ID;
+static char g_log_path[96]      = AFR_BASE "/" DEFAULT_TITLE_ID "/bs_log.txt";
+static char g_config_path[96]   = AFR_BASE "/" DEFAULT_TITLE_ID "/redirects.json";
+static char g_features_path[96] = AFR_BASE "/" DEFAULT_TITLE_ID "/features.json";
+static char g_metadata_path[96] = AFR_BASE "/" DEFAULT_TITLE_ID "/song_metadata.json";
+static char g_profiles_path[96] = AFR_BASE "/" DEFAULT_TITLE_ID "/game_profiles.json";
+static char g_gamedata_requests_path[96] = AFR_BASE "/" DEFAULT_TITLE_ID "/game_data_requests.txt";
+static char g_gamedata_status_path[96]   = AFR_BASE "/" DEFAULT_TITLE_ID "/game_data_status.txt";
+static char g_gamedata_dir[96]           = AFR_BASE "/" DEFAULT_TITLE_ID "/game_data";
+
+// Keep the historical macro NAMES as aliases onto the runtime globals so every
+// existing call site compiles unchanged; resolve_paths() fills the globals.
+#define LOG_PATH               g_log_path
+#define CONFIG_PATH            g_config_path
+#define FEATURES_PATH          g_features_path
+#define METADATA_PATH          g_metadata_path
+
+// ── Version-specific IL2CPP offsets (M17) ───────────────────────────────────
+// Defaults = the CUSA12878 v2.04 values, hardware-proven across Exp 160-295.
+// load_game_profile() overrides these from game_profiles.json ONLY when a
+// matching profile is deployed AND every parsed RVA passes validation.
+typedef struct {
+    uint64_t tmp_set_text_rva;              // TMP_Text set_text (virtual, slot 66)
+    uint64_t tmp_settext_rva;               // TMP_Text SetText (non-virtual)
+    uint64_t move_next_rva;                 // <SetDataFromLevelAsync> MoveNext (metadata)
+    uint64_t got_sce_move_read_recent_rva;  // GOT slot: sceMoveReadStateRecent
+    uint64_t got_sce_pad_read_rva;          // GOT slot: scePadRead
+    uint64_t move_data_button_off;          // SceMoveData button u16 offset
+    uint64_t move_data_trigger_off;         // SceMoveData trigger u16 offset
+    char     source[56];                    // which profile supplied these (log/toast)
+} GameProfile;
+
+static GameProfile g_profile = {
+    0x2D35BE0, 0x2D3E1D0, 0x1D377C0, 0x1c634e8, 0x1c63500, 0x18, 0x1A,
+    "compiled-default(" DEFAULT_TITLE_ID "@" DEFAULT_GAME_VERSION ")"
+};
 
 // ── Dynamic redirect table ──────────────────────────────────────────────────
 static char *REDIRECT_KEYS[MAX_REDIRECTS];
@@ -67,6 +118,7 @@ static int g_feature_beatmap_mode_mapping = 1;
 static int g_feature_song_previews = 1;
 static int g_feature_in_game_plugin_toggle = 1;   // M11: Move button+trigger hotkey (gates ONLY this feature)
 static int g_feature_game_data_extractor = 1;    // M12: in-console extractor (console-maintenance tooling; NOT gated by the kill switch)
+static int g_feature_game_profiles = 1;          // M17: detect build + read game_profiles.json for version-specific offsets; OFF → compiled-in CUSA12878 v2.04 offsets
 
 // ── Song metadata replacement table ──────────────────────────────────────────
 // Loaded from /data/GoldHEN/AFR/CUSA12878/song_metadata.json
@@ -135,12 +187,14 @@ static void load_features(void) {
             g_feature_in_game_plugin_toggle = val;
         } else if (strcmp(key, "enable_game_data_extractor") == 0) {
             g_feature_game_data_extractor = val;
+        } else if (strcmp(key, "enable_game_profiles") == 0) {
+            g_feature_game_profiles = val;
         }
     }
 
-    char logmsg[256];
-    snprintf(logmsg, sizeof(logmsg), "features: plugin=%d custom_song_replacements=%d metadata_modification=%d beatmap_mode_mapping=%d song_previews=%d in_game_plugin_toggle=%d game_data_extractor=%d",
-             g_feature_plugin_enabled, g_feature_custom_song_replacements, g_feature_song_metadata_modification, g_feature_beatmap_mode_mapping, g_feature_song_previews, g_feature_in_game_plugin_toggle, g_feature_game_data_extractor);
+    char logmsg[320];
+    snprintf(logmsg, sizeof(logmsg), "features: plugin=%d custom_song_replacements=%d metadata_modification=%d beatmap_mode_mapping=%d song_previews=%d in_game_plugin_toggle=%d game_data_extractor=%d game_profiles=%d",
+             g_feature_plugin_enabled, g_feature_custom_song_replacements, g_feature_song_metadata_modification, g_feature_beatmap_mode_mapping, g_feature_song_previews, g_feature_in_game_plugin_toggle, g_feature_game_data_extractor, g_feature_game_profiles);
     log_write(logmsg);
     if (!g_feature_plugin_enabled) {
         log_write("DISABLED: enable_plugin is false — ALL plugin behavior off (stock game)");
@@ -290,7 +344,7 @@ static void load_redirects(void) {
         if (strchr(vals[i], '/')) {
             snprintf(buf_val, sizeof(buf_val), "%s", vals[i]);
         } else {
-            snprintf(buf_val, sizeof(buf_val), AFR_BASE "/" TITLE_ID "/%s", vals[i]);
+            snprintf(buf_val, sizeof(buf_val), "%s/%s", g_afr_dir, vals[i]);
         }
         REDIRECT_KEYS[i] = (char *)malloc(strlen(keys[i]) + 1);
         REDIRECT_VALS[i] = (char *)malloc(strlen(buf_val) + 1);
@@ -338,7 +392,7 @@ static void free_redirects(void) {
 
 static void ensure_dir(void) {
     sceKernelMkdir(AFR_BASE, 0777);
-    sceKernelMkdir(AFR_BASE "/" TITLE_ID, 0777);
+    sceKernelMkdir(g_afr_dir, 0777);
 }
 
 static int log_write(const char *msg) {
@@ -915,8 +969,9 @@ static void move_next_hook(void* state_machine) {
 // 0x18224b0). Therefore the hijack must WAIT until the slot holds a
 // canonical pointer OUTSIDE the eboot's own text (the pad slot was already
 // bound at open #1; the move slot binds when VR init first polls the Moves).
-#define GOT_RVA_SCE_MOVE_READ_RECENT 0x1c634e8
-#define GOT_RVA_SCE_PAD_READ         0x1c63500
+// M17: the GOT-slot RVAs are version-specific — moved into g_profile
+// (g_profile.got_sce_move_read_recent_rva / g_profile.got_sce_pad_read_rva),
+// defaulting to the CUSA12878 v2.04 values 0x1c634e8 / 0x1c63500.
 // eboot text span (first PT_LOAD) — slot values INSIDE it are lazy PLT stubs
 #define EBOOT_TEXT_SPAN 0x2000000ULL
 // hijack retry caps: the pad slot binds at open #1 (observed); the move slot
@@ -930,8 +985,8 @@ static void move_next_hook(void* state_machine) {
 #define MOVE_BUTTON_MOVE 0x0004u
 #define MOVE_COMBO (MOVE_BUTTON_TRIGGER | MOVE_BUTTON_MOVE)   // 0x0006
 #define MOVE_TRIGGER_ANALOG_THRESH 0x0080u   // trigger analog u16 @ +0x1A (fallback when bit 0x2 absent)
-#define MOVE_DATA_BUTTON_OFF 0x18            // button_data u16 offset in SceMoveData
-#define MOVE_DATA_TRIGGER_OFF 0x1A           // trigger u16 offset in SceMoveData
+// M17: SceMoveData field offsets moved into g_profile.move_data_button_off /
+// g_profile.move_data_trigger_off (defaults 0x18 / 0x1A for CUSA12878 v2.04).
 #define COMBO_HOLD_US 2000000ULL             // 2 s hold (sceKernelGetProcessTime is µs)
 #define COMBO_GAP_US 250000ULL               // poll-to-poll continuity window (two Move handles interleave)
 #define TOGGLE_COOLDOWN_US 3000000ULL        // global re-toggle cooldown (shared by both hook paths)
@@ -1183,8 +1238,8 @@ static int move_read_hook(int32_t handle, int64_t a2, void *a3, int64_t a4) {
         for (int i = 0; i < 8; i++) g_move_prev_words[i] = w[i];
 #endif
 
-        uint16_t bd = *(uint16_t *)((char *)data + MOVE_DATA_BUTTON_OFF);
-        uint16_t trig = *(uint16_t *)((char *)data + MOVE_DATA_TRIGGER_OFF);
+        uint16_t bd = *(uint16_t *)((char *)data + g_profile.move_data_button_off);
+        uint16_t trig = *(uint16_t *)((char *)data + g_profile.move_data_trigger_off);
         int move_held = (bd & MOVE_BUTTON_MOVE) != 0;
         int trig_held = ((bd & MOVE_BUTTON_TRIGGER) != 0) || (trig > MOVE_TRIGGER_ANALOG_THRESH);
         int clean = (bd & ~MOVE_COMBO) == 0;   // no other button bit set
@@ -1299,7 +1354,7 @@ static void try_install_pad_hook(void) {
     if (!g_feature_in_game_plugin_toggle) return;  // NOT gated by the kill switch (one-way-door rule)
 
     g_pad_hijack_attempts++;
-    int rc = try_hijack_got_slot(GOT_RVA_SCE_PAD_READ, "scePadRead",
+    int rc = try_hijack_got_slot(g_profile.got_sce_pad_read_rva, "scePadRead",
                                  (void **)&g_orig_pad_read, (void *)pad_read_hook);
     if (rc == 1) {
         g_pad_hijack_done = 1;
@@ -1328,7 +1383,7 @@ static void try_install_move_hook(void) {
     if (!g_feature_in_game_plugin_toggle) return;
 
     g_move_hijack_attempts++;
-    int rc = try_hijack_got_slot(GOT_RVA_SCE_MOVE_READ_RECENT, "sceMoveReadStateRecent",
+    int rc = try_hijack_got_slot(g_profile.got_sce_move_read_recent_rva, "sceMoveReadStateRecent",
                                  (void **)&g_orig_move_read, (void *)move_read_hook);
     if (rc == 1) {
         g_move_hijack_done = 1;
@@ -1378,9 +1433,10 @@ static void try_install_move_hook(void) {
 // console-maintenance tooling, not game behavior — the enable_plugin kill
 // switch deliberately does not gate it, so a user can fill their game-data
 // cache regardless of the plugin's game-behavior state).
-#define GAMEDATA_REQUESTS_PATH AFR_BASE "/" TITLE_ID "/game_data_requests.txt"
-#define GAMEDATA_STATUS_PATH  AFR_BASE "/" TITLE_ID "/game_data_status.txt"
-#define GAMEDATA_DIR          AFR_BASE "/" TITLE_ID "/game_data"
+// M17: aliases onto the runtime globals (resolved per detected title id).
+#define GAMEDATA_REQUESTS_PATH g_gamedata_requests_path
+#define GAMEDATA_STATUS_PATH   g_gamedata_status_path
+#define GAMEDATA_DIR           g_gamedata_dir
 #define GAMEDATA_REQ_MAX      256   // max request lines
 #define GAMEDATA_LINE_MAX     300   // max path length per line
 #define GAMEDATA_READ_MAX     (64 * 1024)  // requests/status read cap
@@ -1665,9 +1721,9 @@ static void try_install_tmp_hook(void) {
     }
 
     char logmsg[256];
-    uint64_t target = il2cpp_base + 0x2D35BE0;
-    uint64_t target2 = il2cpp_base + 0x2D3E1D0;
-    uint64_t target3 = il2cpp_base + 0x1D377C0;  // MoveNext, not SetDataFromLevelAsync
+    uint64_t target = il2cpp_base + g_profile.tmp_set_text_rva;   // M17: offsets from g_profile (v2.04 defaults unless overridden)
+    uint64_t target2 = il2cpp_base + g_profile.tmp_settext_rva;
+    uint64_t target3 = il2cpp_base + g_profile.move_next_rva;     // MoveNext, not SetDataFromLevelAsync
     snprintf(logmsg, sizeof(logmsg), "[METADATA] IL2CPP base: 0x%lx, set_text: 0x%lx, SetText: 0x%lx, MoveNext: 0x%lx (attempt %d, open #%d)",
              il2cpp_base, target, target2, target3, g_tmp_hook_attempts, g_open_count);
     log_write(logmsg);
@@ -1685,18 +1741,295 @@ static void try_install_tmp_hook(void) {
     log_write("[METADATA] TMP_Text.set_text + SetText + MoveNext hooks installed");
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// M17 — version-agnostic build detection + game-profile loading
+// ════════════════════════════════════════════════════════════════════════════
+// None of this runs a risky syscall: it is file reads + byte parsing, every
+// result is bounds-checked, and ANY anomaly leaves the compiled-in CUSA12878
+// v2.04 defaults in place. The shipped game_profiles.json's only real profile
+// (CUSA12878@2.04) carries offsets identical to those defaults, so applying it
+// on the known-good target is a verifiable no-op.
+
+// A valid PS4 title id is 4 uppercase letters + 5 digits (e.g. CUSA12878).
+static int m17_valid_title_id(const char *s) {
+    if (!s) return 0;
+    int n = 0; while (s[n]) n++;
+    if (n != 9) return 0;
+    for (int i = 0; i < 4; i++) if (s[i] < 'A' || s[i] > 'Z') return 0;
+    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
+// Minimal param.sfo string-value reader. Returns 1 if the key was found and a
+// string value copied into out. Fully bounds-checked against len.
+static int m17_sfo_get(const unsigned char *buf, size_t len, const char *key, char *out, int outsz) {
+    if (len < 0x14) return 0;
+    if (!(buf[0] == 0x00 && buf[1] == 0x50 && buf[2] == 0x53 && buf[3] == 0x46)) return 0; // "\0PSF"
+    uint32_t key_table  = *(const uint32_t *)(buf + 0x08);
+    uint32_t data_table = *(const uint32_t *)(buf + 0x0C);
+    uint32_t entries    = *(const uint32_t *)(buf + 0x10);
+    if (key_table > len || data_table > len || entries > 2048) return 0;
+    for (uint32_t i = 0; i < entries; i++) {
+        size_t e = 0x14 + (size_t)i * 16;
+        if (e + 16 > len) return 0;
+        uint16_t key_off  = *(const uint16_t *)(buf + e + 0x00);
+        uint32_t data_len = *(const uint32_t *)(buf + e + 0x04);
+        uint32_t data_off = *(const uint32_t *)(buf + e + 0x0C);
+        size_t kpos = (size_t)key_table + key_off;
+        if (kpos >= len) continue;
+        const char *k = (const char *)(buf + kpos);
+        size_t kmax = len - kpos, kl = 0;
+        while (kl < kmax && k[kl]) kl++;
+        if (kl == kmax) continue;                // key not terminated in bounds
+        if (strcmp(k, key) != 0) continue;
+        size_t dpos = (size_t)data_table + data_off;
+        if (dpos >= len) return 0;
+        size_t avail = len - dpos;
+        size_t copy = data_len < avail ? data_len : avail;
+        int j = 0;
+        for (size_t p = 0; p < copy && j < outsz - 1; p++) {
+            char c = (char)buf[dpos + p];
+            if (c == '\0') break;
+            out[j++] = c;
+        }
+        out[j] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+// Detect title id + app version from /app0/sce_sys/param.sfo. On any failure the
+// compiled DEFAULT_TITLE_ID / DEFAULT_GAME_VERSION are left untouched.
+static void detect_game_build(void) {
+    int fd = sceKernelOpen(PARAM_SFO_PATH, O_RDONLY, 0);
+    if (fd < 0) fd = open(PARAM_SFO_PATH, O_RDONLY, 0);
+    if (fd < 0) return;
+    static unsigned char sfo[PARAM_SFO_MAX];
+    ssize_t got = read(fd, sfo, sizeof(sfo));
+    close(fd);
+    if (got <= 0x14) return;
+    char tid[32] = {0};
+    if (m17_sfo_get(sfo, (size_t)got, "TITLE_ID", tid, sizeof(tid)) && m17_valid_title_id(tid)) {
+        snprintf(g_title_id, sizeof(g_title_id), "%s", tid);
+    }
+    char ver[32] = {0};
+    if (m17_sfo_get(sfo, (size_t)got, "APP_VER", ver, sizeof(ver)) && ver[0]) {
+        snprintf(g_game_version, sizeof(g_game_version), "%s", ver);
+    }
+}
+
+// Build every AFR path from the resolved title id.
+static void resolve_paths(void) {
+    snprintf(g_afr_dir, sizeof(g_afr_dir), "%s/%s", AFR_BASE, g_title_id);
+    snprintf(g_log_path,      sizeof(g_log_path),      "%s/bs_log.txt",            g_afr_dir);
+    snprintf(g_config_path,   sizeof(g_config_path),   "%s/redirects.json",        g_afr_dir);
+    snprintf(g_features_path, sizeof(g_features_path), "%s/features.json",         g_afr_dir);
+    snprintf(g_metadata_path, sizeof(g_metadata_path), "%s/song_metadata.json",    g_afr_dir);
+    snprintf(g_profiles_path, sizeof(g_profiles_path), "%s/game_profiles.json",    g_afr_dir);
+    snprintf(g_gamedata_requests_path, sizeof(g_gamedata_requests_path), "%s/game_data_requests.txt", g_afr_dir);
+    snprintf(g_gamedata_status_path,   sizeof(g_gamedata_status_path),   "%s/game_data_status.txt",   g_afr_dir);
+    snprintf(g_gamedata_dir,           sizeof(g_gamedata_dir),           "%s/game_data",              g_afr_dir);
+}
+
+// ── Tiny, defensive JSON helpers (scoped to a byte range) ───────────────────
+static int m17_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+// Returns the matching '}' for the '{' at p (p must point at '{'), string-aware.
+static const char *m17_match_brace(const char *p, const char *end) {
+    int depth = 0, instr = 0;
+    for (; p < end; p++) {
+        char c = *p;
+        if (instr) { if (c == '\\') p++; else if (c == '"') instr = 0; continue; }
+        if (c == '"') instr = 1;
+        else if (c == '{') depth++;
+        else if (c == '}') { if (--depth == 0) return p; }
+    }
+    return NULL;
+}
+
+// Within [start,end), find "key" followed by ':' and return the value start.
+static const char *m17_find(const char *start, const char *end, const char *key) {
+    char pat[64];
+    int n = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (n <= 0 || n >= (int)sizeof(pat)) return NULL;
+    for (const char *p = start; p + n <= end; p++) {
+        if (strncmp(p, pat, (size_t)n) != 0) continue;
+        const char *q = p + n;
+        while (q < end && m17_ws(*q)) q++;
+        if (q < end && *q == ':') {
+            q++;
+            while (q < end && m17_ws(*q)) q++;
+            return q;
+        }
+    }
+    return NULL;
+}
+
+static int m17_read_str(const char *valp, const char *end, char *out, int outsz) {
+    if (!valp || valp >= end || *valp != '"') return 0;
+    valp++;
+    int j = 0;
+    while (valp < end && *valp != '"' && j < outsz - 1) {
+        if (*valp == '\\' && valp + 1 < end) valp++;
+        out[j++] = *valp++;
+    }
+    out[j] = '\0';
+    return 1;
+}
+
+static int m17_read_hex(const char *valp, const char *end, uint64_t *out) {
+    if (!valp || valp >= end) return 0;
+    char tmp[32]; int j = 0;
+    const char *q = valp;
+    if (*q == '"') q++;
+    while (q < end && j < (int)sizeof(tmp) - 1) {
+        char c = *q;
+        if (c == '"' || c == ',' || c == '}' || c == ']' || m17_ws(c)) break;
+        tmp[j++] = c; q++;
+    }
+    tmp[j] = '\0';
+    if (j == 0) return 0;
+    char *ep = NULL;
+    uint64_t v = strtoull(tmp, &ep, 0);   // base 0 → "0x..." hex or decimal
+    if (ep == tmp) return 0;
+    *out = v;
+    return 1;
+}
+
+// "2.04" vs "02.04" → equal (strip leading zeros of the whole string).
+static int m17_version_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    if (strcmp(a, b) == 0) return 1;
+    while (*a == '0') a++;
+    while (*b == '0') b++;
+    return strcmp(a, b) == 0;
+}
+
+// Load the IL2CPP offsets for the detected build from game_profiles.json. The
+// selection order is: exact title+version → title only → default_profile. ANY
+// failure or validation miss keeps the compiled-in defaults in g_profile.
+static void load_game_profile(void) {
+    if (!g_feature_game_profiles) {
+        log_write("[M17] enable_game_profiles=0 — using compiled-in offsets (" DEFAULT_TITLE_ID "@" DEFAULT_GAME_VERSION ")");
+        return;
+    }
+    int fd = sceKernelOpen(g_profiles_path, O_RDONLY, 0);
+    if (fd < 0) fd = open(g_profiles_path, O_RDONLY, 0);
+    if (fd < 0) { log_write("[M17] no game_profiles.json — using compiled-in offsets"); return; }
+    static char buf[PROFILES_BUF_MAX];
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (got <= 0) { log_write("[M17] game_profiles.json empty — compiled-in offsets"); return; }
+    buf[got] = '\0';
+    const char *end = buf + got;
+
+    const char *pf = m17_find(buf, end, "profiles");
+    if (!pf || *pf != '{') { log_write("[M17] game_profiles.json: no profiles object — compiled-in offsets"); return; }
+    const char *pfend = m17_match_brace(pf, end);
+    if (!pfend) { log_write("[M17] game_profiles.json: unterminated profiles — compiled-in offsets"); return; }
+
+    char defkey[64] = {0};
+    const char *dv = m17_find(buf, end, "default_profile");   // top-level key (order-independent)
+    if (dv) m17_read_str(dv, end, defkey, sizeof(defkey));
+
+    const char *best_s = NULL, *best_e = NULL; int best_score = -1; char best_key[64] = {0};
+    const char *def_s = NULL, *def_e = NULL; char def_key[64] = {0};
+
+    const char *p = pf + 1;
+    while (p < pfend) {
+        while (p < pfend && *p != '"') p++;           // next key quote
+        if (p >= pfend) break;
+        char keybuf[64];
+        if (!m17_read_str(p, pfend, keybuf, sizeof(keybuf))) break;
+        p++;
+        while (p < pfend && *p != '"') { if (*p == '\\') p++; p++; }   // past key string
+        if (p < pfend) p++;
+        while (p < pfend && *p != ':') p++;
+        if (p >= pfend) break;
+        p++;
+        while (p < pfend && m17_ws(*p)) p++;
+        if (p >= pfend || *p != '{') continue;        // value is not an object — skip
+        const char *cs = p;
+        const char *ce = m17_match_brace(cs, pfend);
+        if (!ce) break;
+
+        if (keybuf[0] != '_') {                        // '_' keys are documentation
+            char tid[32] = {0}, ver[32] = {0};
+            const char *tp = m17_find(cs, ce, "title_id");     if (tp) m17_read_str(tp, ce, tid, sizeof(tid));
+            const char *vp = m17_find(cs, ce, "game_version"); if (vp) m17_read_str(vp, ce, ver, sizeof(ver));
+            int score = -1;
+            if (tid[0] && strcmp(tid, g_title_id) == 0) score = m17_version_eq(ver, g_game_version) ? 2 : 1;
+            if (score > best_score) { best_score = score; best_s = cs; best_e = ce; snprintf(best_key, sizeof(best_key), "%s", keybuf); }
+            if (defkey[0] && strcmp(keybuf, defkey) == 0) { def_s = cs; def_e = ce; snprintf(def_key, sizeof(def_key), "%s", keybuf); }
+        }
+        p = ce + 1;
+    }
+
+    const char *cs = NULL, *ce = NULL; const char *used = NULL;
+    if (best_score >= 1) { cs = best_s; ce = best_e; used = best_key; }
+    else if (def_s)      { cs = def_s; ce = def_e; used = def_key; }
+    if (!cs) { log_write("[M17] no matching profile — compiled-in offsets"); return; }
+
+    GameProfile t = g_profile;   // start from the known-good defaults
+    uint64_t v; const char *x; int ok = 1;
+    x = m17_find(cs, ce, "move_next_rva");                 if (x && m17_read_hex(x, ce, &v)) t.move_next_rva = v; else ok = 0;
+    x = m17_find(cs, ce, "tmp_set_text_rva");              if (x && m17_read_hex(x, ce, &v)) t.tmp_set_text_rva = v; else ok = 0;
+    x = m17_find(cs, ce, "tmp_settext_rva");               if (x && m17_read_hex(x, ce, &v)) t.tmp_settext_rva = v; else ok = 0;
+    x = m17_find(cs, ce, "got_sce_move_read_recent_rva");  if (x && m17_read_hex(x, ce, &v)) t.got_sce_move_read_recent_rva = v; else ok = 0;
+    x = m17_find(cs, ce, "got_sce_pad_read_rva");          if (x && m17_read_hex(x, ce, &v)) t.got_sce_pad_read_rva = v; else ok = 0;
+    x = m17_find(cs, ce, "move_data_button_off");          if (x && m17_read_hex(x, ce, &v)) t.move_data_button_off = v;   // optional
+    x = m17_find(cs, ce, "move_data_trigger_off");         if (x && m17_read_hex(x, ce, &v)) t.move_data_trigger_off = v;  // optional
+
+    const uint64_t MAXRVA = 0x8000000ULL;   // 128 MB — well beyond the eboot text span
+    if (!ok
+        || t.move_next_rva == 0 || t.move_next_rva >= MAXRVA
+        || t.tmp_set_text_rva == 0 || t.tmp_set_text_rva >= MAXRVA
+        || t.tmp_settext_rva == 0 || t.tmp_settext_rva >= MAXRVA
+        || t.got_sce_move_read_recent_rva == 0 || t.got_sce_move_read_recent_rva >= MAXRVA
+        || t.got_sce_pad_read_rva == 0 || t.got_sce_pad_read_rva >= MAXRVA) {
+        char lm[160];
+        snprintf(lm, sizeof(lm), "[M17] profile '%s' failed validation — KEEPING compiled-in offsets", used ? used : "?");
+        log_write(lm);
+        return;
+    }
+    snprintf(t.source, sizeof(t.source), "%s", used ? used : "?");
+    g_profile = t;
+    char lm[256];
+    snprintf(lm, sizeof(lm),
+             "[M17] applied profile '%s' (score %d): move_next=0x%llx set_text=0x%llx settext=0x%llx got_move=0x%llx got_pad=0x%llx",
+             used ? used : "?", best_score,
+             (unsigned long long)g_profile.move_next_rva, (unsigned long long)g_profile.tmp_set_text_rva,
+             (unsigned long long)g_profile.tmp_settext_rva, (unsigned long long)g_profile.got_sce_move_read_recent_rva,
+             (unsigned long long)g_profile.got_sce_pad_read_rva);
+    log_write(lm);
+}
+
 extern "C" int module_start(size_t argc, const void *args) {
     (void)argc;(void)args;
     OrbisNotificationRequest notif;
 
+    // M17: detect the running build (title id + version) and resolve the AFR
+    // paths BEFORE anything writes to the log — on CUSA12878 this reproduces the
+    // old compile-time paths exactly; on any other build it follows the title.
+    detect_game_build();
+    resolve_paths();
     ensure_dir();
     log_write("=== BS Deluxe " PLUGIN_VERSION PLUGIN_VARIANT " started ===");
     log_write(PLUGIN_VERSION " — dynamic redirect config (reads redirects.json from AFR)");
-    log_write("config: " CONFIG_PATH);
+    {
+        char cl[192];
+        snprintf(cl, sizeof(cl), "config: %s", g_config_path);
+        log_write(cl);
+        snprintf(cl, sizeof(cl), "[M17] build target: %s@%s  afr=%s", g_title_id, g_game_version, g_afr_dir);
+        log_write(cl);
+    }
 
     // Load feature flags first — they gate everything else
     load_redirects();
     load_features();
+    // M17: override the IL2CPP offsets from game_profiles.json for the detected
+    // build (flag-gated; validated; falls back to the compiled v2.04 defaults).
+    load_game_profile();
     if (g_feature_song_metadata_modification) {
         load_song_metadata();
     }
@@ -1756,11 +2089,12 @@ extern "C" int module_start(size_t argc, const void *args) {
                           + g_feature_beatmap_mode_mapping
                           + g_feature_song_previews
                           + g_feature_in_game_plugin_toggle
-                          + g_feature_game_data_extractor;
+                          + g_feature_game_data_extractor
+                          + g_feature_game_profiles;
         memset(&notif,0,sizeof(notif)); notif.type=(OrbisNotificationRequestType)0; notif.targetId=-1;
         if (g_feature_plugin_enabled) {
             snprintf(notif.message,sizeof(notif.message),
-                     "BS Deluxe %s%s (ON)\nBy Chris Primeish\n(%d/6 features ON)",
+                     "BS Deluxe %s%s (ON)\nBy Chris Primeish\n(%d/7 features ON)",
                      PLUGIN_VERSION, PLUGIN_VARIANT, enabled_count);
         } else {
             snprintf(notif.message,sizeof(notif.message),

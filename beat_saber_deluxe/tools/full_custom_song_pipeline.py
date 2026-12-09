@@ -78,7 +78,9 @@ def load_config(config_path: str) -> dict:
     default_config = {
         "ps4": {"ip": "192.168.100.117", "ftp_port": 2121,
                 "ftp_user": "anonymous", "ftp_password": ""},
-        "title": {"id": "CUSA12878", "patch_suffix": "-patch"},
+        # M17: `version` selects the game_profiles.json profile for this build
+        # (title id + version). Default = the original hardware-proven v2.04.
+        "title": {"id": "CUSA12878", "version": "2.04", "patch_suffix": "-patch"},
         "paths": {
             "afr_base": "/data/GoldHEN/AFR",
             "afr_target_suffix": "_v3.bundle",
@@ -189,6 +191,7 @@ def load_config(config_path: str) -> dict:
 # Imports from our toolchain
 # ---------------------------------------------------------------------------
 import build_pack_mode_bundles as pack_modes_builder
+import game_profiles  # M17: version-agnostic build profiles
 import song_previews
 import soundfile as sf
 import UnityPy
@@ -550,7 +553,7 @@ def update_audio_gz(cab, duration: float, sample_rate: int = SAMPLE_RATE,
 
 def is_v2_beatmap(data: dict) -> bool:
     """Check if a beatmap dict is in V2 format (needs conversion)."""
-    ver = data.get("version") or data.get("_version") or ""
+    ver = str(data.get("version") or data.get("_version") or "")
     if ver.startswith("2"):
         return True
     if "_notes" in data and "colorNotes" not in data:
@@ -575,6 +578,58 @@ def is_v4_beatmap(data: dict) -> bool:
         "colorNotesData", "bombNotesData", "obstaclesData",
         "arcsData", "chainsData", "basicBeatmapEventsData",
     ))
+
+
+# Beatmap schema major versions this pipeline understands end-to-end.
+# V2 → convert_v2_to_v3, V4 → convert_v4_to_v3, V3 → used as-is. Kept as a set so
+# a newer BeatSaver/PC export (a future major) is flagged rather than silently
+# mishandled (M17: forward-tolerance for later PC map formats).
+KNOWN_BEATMAP_MAJORS = frozenset({2, 3, 4})
+
+
+def beatmap_major_version(data: dict):
+    """
+    Best-effort major version of a beatmap dict (int), or None if it can't be
+    told from the 'version'/'_version' field. Structural markers still decide
+    conversion elsewhere; this is for reporting/forward-tolerance only.
+    """
+    ver = str(data.get("version") or data.get("_version") or "").strip()
+    if not ver:
+        return None
+    head = ver.split(".", 1)[0]
+    return int(head) if head.isdigit() else None
+
+
+def is_known_beatmap_version(data: dict) -> bool:
+    """
+    True if the beatmap is a schema the pipeline converts/handles: a known major
+    (2/3/4) OR recognizable V2/V4 structural markers (version-less community maps).
+    """
+    major = beatmap_major_version(data)
+    if major is not None and major in KNOWN_BEATMAP_MAJORS:
+        return True
+    # Version-less maps: fall back to structure.
+    return is_v2_beatmap(data) or is_v4_beatmap(data) or (
+        "colorNotes" in data or "_notes" in data
+    )
+
+
+def warn_if_unknown_beatmap_version(data: dict, context: str = "") -> bool:
+    """
+    Log a clear warning when a beatmap declares a major version newer than this
+    pipeline knows (e.g. a future v5), so it is handled as best-effort V3 rather
+    than silently producing a broken chart. Returns True if a warning was logged.
+    """
+    major = beatmap_major_version(data)
+    if major is not None and major > max(KNOWN_BEATMAP_MAJORS):
+        where = f" ({context})" if context else ""
+        log.warning(
+            f"  ⚠️  beatmap schema v{major}.x is newer than this pipeline supports "
+            f"(known: v2/v3/v4){where} — treating it as V3. If notes look wrong, the "
+            f"converter may need updating for the new format."
+        )
+        return True
+    return False
 
 
 # V4 columnar pairs: (event array name, data array name, V3 target key).
@@ -983,6 +1038,9 @@ def replace_beatmaps(cab, beatmap_dir: str, ignore_non_standard=False, auto_conv
                 path = os.path.join(beatmap_dir, matched_file)
                 with open(path, 'r', encoding='utf-8') as fh:
                     data = json.load(fh)
+
+                # M17: warn (don't fail) if the map declares a newer schema major.
+                warn_if_unknown_beatmap_version(data, context=matched_file)
 
                 # Auto-convert V4 columnar → V3 denormalized if needed
                 # (Exp 228: v4 sources otherwise ship {b,i}-only notes)
@@ -4563,6 +4621,10 @@ DEFAULT_FEATURES = {
     # pipeline needs out of the game's own mounts during a normal boot;
     # --pull-game-data mirrors them into the local game_data cache.
     "enable_game_data_extractor": True,
+    # M17: version-agnostic game profiles — the plugin detects the running build
+    # (title id + version) and reads game_profiles.json for its IL2CPP offsets.
+    # OFF → the plugin uses its compiled-in CUSA12878 v2.04 offsets.
+    "enable_game_profiles": True,
 }
 
 def _get_local_features_path(project_root: str = PROJECT_ROOT) -> str:
@@ -4636,6 +4698,86 @@ def _deploy_features_to_ps4(config: dict):
         log.info("  ✅ Features config deployed")
     else:
         log.warning(f"  ⚠️  Features config deploy failed: {result.stderr}")
+
+# ── M17: game profiles (version-agnostic build offsets) ─────────────────────
+GAME_PROFILES_FILENAME = "game_profiles.json"
+
+def _get_local_game_profiles_path(project_root: str = PROJECT_ROOT) -> str:
+    """Return the local path to the canonical game_profiles.json."""
+    return os.path.join(project_root, GAME_PROFILES_FILENAME)
+
+def _get_remote_game_profiles_path(config: dict) -> str:
+    """Return the remote AFR path for game_profiles.json."""
+    cfg_paths = config.get('paths', {})
+    cfg_title = config.get('title', {})
+    afr_base = cfg_paths.get('afr_base', '/data/GoldHEN/AFR')
+    title_id = cfg_title.get('id', 'CUSA12878')
+    return f"{afr_base}/{title_id}/{GAME_PROFILES_FILENAME}"
+
+def _preflight_game_profiles(config: dict) -> None:
+    """
+    Validate game_profiles.json and confirm the configured build (title id +
+    version) resolves to a usable profile BEFORE deploying. Logs a warning when
+    the match is a title-only / default fallback (offsets may be wrong for an
+    unverified build) but never aborts — the plugin still validates on-console.
+    """
+    local_path = _get_local_game_profiles_path()
+    if not os.path.exists(local_path):
+        log.warning(f"  ⚠️  {local_path} not found — the plugin will use its compiled-in v2.04 offsets")
+        return
+    data = game_profiles.load_game_profiles(local_path)
+    problems = game_profiles.validate_profiles(data)
+    for p in problems:
+        log.warning(f"  ⚠️  game_profiles.json: {p}")
+    title_id, version = game_profiles.active_title_version(config)
+    try:
+        key, prof = game_profiles.select_profile(data, title_id, version)
+    except game_profiles.GameProfileError as exc:
+        log.warning(f"  ⚠️  {exc} — the plugin will fall back to compiled-in offsets")
+        return
+    status = prof.get('status', '?')
+    if game_profiles.version_matches(prof, version) and str(prof.get('title_id')) == title_id:
+        log.info(f"  Game profile for {title_id}@{version}: '{key}' (status: {status})")
+    else:
+        log.warning(
+            f"  ⚠️  No exact profile for {title_id}@{version}; nearest is '{key}' "
+            f"(status: {status}). If this is a NEW build, derive offsets with "
+            f"development/scripts/derive_game_profile.py before relying on metadata/hotkeys."
+        )
+    try:
+        game_profiles.profile_offsets(prof)
+    except game_profiles.GameProfileError as exc:
+        log.warning(f"  ⚠️  selected profile '{key}' has invalid offsets: {exc}")
+
+def _deploy_game_profiles_to_ps4(config: dict):
+    """Upload the canonical game_profiles.json to the PS4 via FTP (M17)."""
+    _ensure_afr_title_dir(config)
+    import subprocess as sp
+
+    ps4_cfg = config.get('ps4', {})
+    host = ps4_cfg.get('ip', '192.168.100.117')
+    port = ps4_cfg.get('ftp_port', 2121)
+    user = ps4_cfg.get('ftp_user', 'anonymous')
+    password = ps4_cfg.get('ftp_password', '')
+    local_path = _get_local_game_profiles_path()
+    remote_path = _get_remote_game_profiles_path(config)
+
+    if not os.path.exists(local_path):
+        log.warning(f"  ⚠️  {local_path} not found — skipping game_profiles.json deploy "
+                    f"(plugin uses compiled-in v2.04 offsets)")
+        return
+
+    _preflight_game_profiles(config)
+
+    user_part = f"{user},{password}" if password else f"{user},"
+    cmd = ["lftp", "-u", user_part, "-p", str(port), host,
+           "-e", f"put {_ftp_quote(local_path)} -o {_ftp_quote(remote_path)}; quit"]
+    log.info(f"  Deploying game_profiles.json to PS4: {remote_path}")
+    result = sp.run(cmd, capture_output=True, text=True, timeout=30)
+    if result.returncode == 0:
+        log.info("  ✅ Game profiles deployed")
+    else:
+        log.warning(f"  ⚠️  Game profiles deploy failed: {result.stderr}")
 
 def _download_features_from_ps4(config: dict) -> dict | None:
     """
@@ -5689,6 +5831,10 @@ Examples:
                              'variant already deployed on the PS4 keeps serving previews meanwhile.')
     parser.add_argument('--deploy-features', action='store_true',
                         help='Deploy the local features.json to the PS4 (runtime feature flags)')
+    parser.add_argument('--deploy-game-profiles', action='store_true',
+                        help='Deploy game_profiles.json to the PS4 (M17: version-specific IL2CPP '
+                             'offsets so the plugin works on builds other than CUSA12878 v2.04). '
+                             'Also deployed by --deploy-full and --deploy-features.')
     parser.add_argument('--debug-logging', action='store_true',
                         help='Build plugin with verbose logging (VERBOSE_LOG define). '
                              'Only meaningful with --deploy-plugin.')
@@ -5832,6 +5978,7 @@ Examples:
         # --skip-plugin-deployment to keep the PS4's current .prx pinned.
         args.deploy_plugin = not args.skip_plugin_deployment
         args.deploy_features = True     # deploy features.json
+        args.deploy_game_profiles = True  # M17: deploy game_profiles.json
         args.no_verify_ps4 = False      # ensure validation runs
 
     # Load PS4 config first
@@ -6494,6 +6641,12 @@ Examples:
         # flag set (Exp 221 fix).
         _deploy_features_to_ps4(config)
         log.info("  ✅ features.json deployed to PS4")
+
+    # M17: deploy the version-agnostic game profiles alongside the feature flags
+    # (also triggered standalone via --deploy-game-profiles). The plugin reads
+    # this to pick the IL2CPP offsets for the running build.
+    if getattr(args, 'deploy_game_profiles', False):
+        _deploy_game_profiles_to_ps4(config)
 
     # -----------------------------------------------------------------------
     # Step 11: Song metadata (song_metadata.json)

@@ -39,7 +39,7 @@ PS4_SONG_METADATA = f"{AFR_TITLE_DIR}/song_metadata.json"
 KNOWN_FLAGS = ("enable_plugin", "enable_beatmap_mode_mapping",
                "enable_song_metadata_modification", "enable_custom_song_replacements",
                "enable_song_previews", "enable_in_game_plugin_toggle",
-               "enable_game_data_extractor")
+               "enable_game_data_extractor", "enable_game_profiles")
 DEFAULTS_TRUE = frozenset(KNOWN_FLAGS)
 
 
