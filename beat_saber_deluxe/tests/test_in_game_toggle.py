@@ -104,8 +104,11 @@ class TestInGameToggleResearchedFacts:
         """THE v0.8052 mechanism: overwrite the GOT slot value with the hook
         address after mprotect RW — no dlsym, no Detour on library code."""
         code = _code()
-        assert "#define GOT_RVA_SCE_MOVE_READ_RECENT 0x1c634e8" in code
-        assert "#define GOT_RVA_SCE_PAD_READ         0x1c63500" in code
+        # M17: the GOT-slot RVAs are now the compiled defaults in g_profile and the
+        # hijack reads them from there (version-agnostic; v2.04 values unchanged).
+        assert "0x1c634e8, 0x1c63500" in code  # g_profile default init
+        assert "try_hijack_got_slot(g_profile.got_sce_pad_read_rva" in code
+        assert "try_hijack_got_slot(g_profile.got_sce_move_read_recent_rva" in code
         assert "try_hijack_got_slot" in code
         assert 'strcmp(info.name, "eboot.bin")' in code
         assert "sceKernelMprotect" in code
@@ -179,7 +182,7 @@ class TestInGameToggleResearchedFacts:
         # the Latest variant must never be a hook target (not imported by the game;
         # comments documenting that fact are fine)
         assert 'dlsym(RTLD_DEFAULT, "sceMoveReadStateLatest")' not in code
-        assert 'GOT_RVA_SCE_MOVE_READ_RECENT' in code  # the Recent variant is the hook target
+        assert 'g_profile.got_sce_move_read_recent_rva' in code  # the Recent variant is the hook target
 
     def test_move_button_bits_from_game_enum(self):
         """Move bits reconstructed from the game's OWN PSMoveButton enum
@@ -204,8 +207,11 @@ class TestInGameToggleResearchedFacts:
         reporting form). Raw-word change diagnostics must exist to confirm
         the offsets empirically on the first hardware boot."""
         code = _code()
-        assert "#define MOVE_DATA_BUTTON_OFF 0x18" in code
-        assert "#define MOVE_DATA_TRIGGER_OFF 0x1A" in code
+        # M17: SceMoveData offsets are now compiled defaults in g_profile (0x18/0x1A),
+        # read via g_profile.move_data_* at the hot path.
+        assert "0x18, 0x1A," in code  # g_profile default init
+        assert "g_profile.move_data_button_off" in code
+        assert "g_profile.move_data_trigger_off" in code
         assert "#define MOVE_TRIGGER_ANALOG_THRESH 0x0080u" in code
         # change-logging diagnostics (empirical offset confirmation)
         assert "MOVE_DIAG_CHANGE_MAX" in code
@@ -284,7 +290,7 @@ class TestInGameToggleResearchedFacts:
 
 class TestInGameToggleVersions:
     def test_plugin_version_bumped(self):
-        assert '#define PLUGIN_VERSION "v0.8055"' in _code()
+        assert '#define PLUGIN_VERSION "v0.8056"' in _code()
 
     def test_debug_variant_indicator(self):
         """Exp 278f (user request): the boot toast + log banner carry ' DEBUG'
@@ -294,12 +300,12 @@ class TestInGameToggleVersions:
         assert '#ifdef VERBOSE_LOG\n#define PLUGIN_VARIANT " DEBUG"' in code.replace('\r\n', '\n')
         assert '#define PLUGIN_VARIANT ""' in code
         assert 'log_write("=== BS Deluxe " PLUGIN_VERSION PLUGIN_VARIANT " started ===")' in code
-        assert '"BS Deluxe %s%s (ON)\\nBy Chris Primeish\\n(%d/6 features ON)"' in code
+        assert '"BS Deluxe %s%s (ON)\\nBy Chris Primeish\\n(%d/7 features ON)"' in code
         assert 'PLUGIN_VERSION, PLUGIN_VARIANT, enabled_count' in code
 
     def test_toast_counts_five_flags(self):
         code = _code()
-        assert "(%d/6 features ON)" in code
+        assert "(%d/7 features ON)" in code  # M17: 7th non-killswitch flag added
         # the new flag participates in the enabled_count sum
         tail = code.split("enabled_count =")[1].split("memset")[0]
         assert "g_feature_in_game_plugin_toggle" in tail
@@ -329,11 +335,12 @@ class TestInGameToggleWebappSurfaces:
         with open(os.path.join(WEBAPP, "static", "app.js"), encoding="utf-8") as f:
             code = f.read()
         assert '"enable_in_game_plugin_toggle"' in code
-        assert 'TOAST_VERSION = "v0.8055"' in code
+        assert 'TOAST_VERSION = "v0.8056"' in code
 
     def test_index_placeholder_five_of_five(self):
         with open(os.path.join(WEBAPP, "static", "index.html"), encoding="utf-8") as f:
             code = f.read()
-        assert "(6/6 features ON)" in code
+        assert "(7/7 features ON)" in code
+        assert "(6/6 features ON)" not in code
         assert "(5/5 features ON)" not in code
         assert "(4/4 features ON)" not in code

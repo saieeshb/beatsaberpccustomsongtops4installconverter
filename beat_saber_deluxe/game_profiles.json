@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "_comment": [
+    "Game Profiles — the single source of truth that makes BSD version-agnostic (M17, Exp 296).",
+    "Each profile pins ONE Beat Saber PS4 build (a title_id + game_version) to the IL2CPP",
+    "code offsets and struct offsets the plugin needs. The plugin reads this file from the",
+    "AFR path at boot, detects the running build from /app0/sce_sys/param.sfo (TITLE_ID +",
+    "APP_VER), selects the matching profile, and overrides its compiled-in defaults. If this",
+    "file is absent, the enable_game_profiles flag is off, or no profile matches, the plugin",
+    "falls back to its compiled-in defaults (CUSA12878 v2.04) — so existing setups are",
+    "unaffected. To add a new build: run development/scripts/derive_game_profile.py against a",
+    "dump of that build to scaffold a profile, fill in the offsets, set status to 'unverified',",
+    "add it under 'profiles', and (once hardware-proven) set status 'verified'. See",
+    ".agent/llm-wiki-knowledge-base/version-agnostic-game-profiles.md.",
+    "Offset values are strings parsed as base-0 integers (0x... hex). RVAs are relative to the",
+    "IL2CPP module base (find_il2cpp_module_base); GOT RVAs are relative to the eboot module",
+    "base. Keys beginning with '_' are documentation and are never selected."
+  ],
+  "default_profile": "CUSA12878@2.04",
+  "profiles": {
+    "CUSA12878@2.04": {
+      "title_id": "CUSA12878",
+      "game_version": "2.04",
+      "aliases": ["02.04", "2.4", "2.04.0"],
+      "status": "verified",
+      "description": "Beat Saber PS4 (US / original BSD target), game v2.04. Offsets hardware-proven across Exp 160-295 — this profile reproduces the pre-M17 compiled-in behavior exactly.",
+      "il2cpp": {
+        "tmp_set_text_rva": "0x2D35BE0",
+        "tmp_settext_rva": "0x2D3E1D0",
+        "move_next_rva": "0x1D377C0",
+        "got_sce_move_read_recent_rva": "0x1c634e8",
+        "got_sce_pad_read_rva": "0x1c63500"
+      },
+      "struct_offsets": {
+        "move_data_button_off": "0x18",
+        "move_data_trigger_off": "0x1A"
+      }
+    }
+  },
+  "_example_template": {
+    "_note": "Copy this block into 'profiles' under the key '<TITLE_ID>@<game_version>', fill the 0x0 offsets, and set status to 'unverified'. It is NEVER selected (keys starting with '_' are ignored by the plugin and pipeline).",
+    "title_id": "CUSAxxxxx",
+    "game_version": "X.YY",
+    "aliases": [],
+    "status": "template",
+    "description": "TEMPLATE — a later Beat Saber build. Derive offsets with development/scripts/derive_game_profile.py.",
+    "il2cpp": {
+      "tmp_set_text_rva": "0x0",
+      "tmp_settext_rva": "0x0",
+      "move_next_rva": "0x0",
+      "got_sce_move_read_recent_rva": "0x0",
+      "got_sce_pad_read_rva": "0x0"
+    },
+    "struct_offsets": {
+      "move_data_button_off": "0x18",
+      "move_data_trigger_off": "0x1A"
+    }
+  }
+}

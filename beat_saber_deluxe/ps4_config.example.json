@@ -11,7 +11,9 @@
 
     "title": {
         "id": "CUSA12878",
-        "patch_suffix": "-patch"
+        "version": "2.04",
+        "patch_suffix": "-patch",
+        "_version_note": "M17: 'version' picks the game_profiles.json profile (title id + version) so the plugin uses the right IL2CPP offsets. Set this to your build's APP_VER if it is not the original v2.04."
     },
 
     "paths": {

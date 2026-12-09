@@ -1,5 +1,34 @@
 # Pipeline Changelog
 
+## v0.5370 (2026-12-09)
+### Added — M17: version-agnostic game profiles (title + version driven)
+- **New `tools/game_profiles.py`** — the Python counterpart to the plugin's
+  loader: `load_game_profiles` / `validate_profiles` / `select_profile`
+  (exact title+version → title-only → `default_profile`) / `profile_offsets`
+  (same non-zero, < 0x8000000 validation as the plugin). Shared by the
+  pipeline, the derivation tool, and the tests.
+- **Config `title.version`** (default `"2.04"`) selects the build's profile;
+  the pipeline deploys the canonical `game_profiles.json` to the AFR path so
+  the plugin can pick the right IL2CPP offsets for whatever build is running.
+  New `--deploy-game-profiles` flag; `--deploy-full` and `--deploy-features`
+  now ship it too. `_preflight_game_profiles` validates + warns when the
+  configured build only resolves to a title-only / default fallback.
+- **`enable_game_profiles` added to `DEFAULT_FEATURES`** (default ON) — kept in
+  sync with the plugin, the webapp `KNOWN_FLAGS`, and `features.json`.
+- **Forward-tolerant PC map formats:** `is_v2_beatmap` hardened against a
+  non-string `version`; new `KNOWN_BEATMAP_MAJORS = {2,3,4}`,
+  `beatmap_major_version`, `is_known_beatmap_version`, and
+  `warn_if_unknown_beatmap_version` (logs a clear warning — rather than
+  silently mishandling — if a map declares a future major like v5, handling it
+  as best-effort V3). Wired at the per-song conversion site.
+- **New dev tool `development/scripts/derive_game_profile.py`** — reads a
+  build's `param.sfo` (TITLE_ID/APP_VER), scaffolds a `<TITLE_ID>@<version>`
+  profile with placeholder offsets + guidance, merges it into
+  `game_profiles.json` (validated), and `--validate`. It is explicit that the
+  five IL2CPP RVAs must be found in the build's own binary (not auto-derivable).
+- 27 new tests (`tests/test_game_profiles.py`); the shipped profile's offsets
+  are asserted to equal the plugin's compiled-in `g_profile` defaults.
+
 ## v0.5369 (2026-10-25)
 ### Changed — M15.4: the GRID-NATIVE selection (the user's Dragon play-test report)
 - **"Chaotic on Hard, notes a bit off the beat, the wrong note chosen from

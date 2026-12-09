@@ -1,8 +1,12 @@
-# PS4 Beat Saber Deluxe — Pipeline & Plugin (v0.8047 / v0.5351)
+# PS4 Beat Saber Deluxe — Pipeline & Plugin (plugin v0.8056 / pipeline v0.5370)
 
 This is the core implementation directory for the **[Beat Saber Deluxe](../README.md)** project.
 
 This document covers pipeline-specific details. See the **[main README](../README.md)** for project overview, requirements, and quick start.
+
+## v0.5370 Highlights (plugin v0.8056)
+
+- **Version-agnostic game profiles (M17)** — the plugin no longer hard-codes CUSA12878 or the v2.04 offsets. At boot it reads `TITLE_ID` + `APP_VER` from `/app0/sce_sys/param.sfo`, resolves every AFR path from the detected title, and loads the IL2CPP offsets (the `TMP_Text.set_text` / `SetText` / `MoveNext` RVAs, the `sceMoveReadStateRecent` / `scePadRead` GOT slots, and the `SceMoveData` struct offsets) from **`game_profiles.json`** by best match (`title@version` → title-only → `default_profile`). Every offset is validated (non-zero, `< 0x8000000`) before use; on any miss or parse failure the plugin keeps its compiled-in `CUSA12878@2.04` defaults, so **stock deployments are byte-for-byte unchanged**. Gated by `enable_game_profiles` (default ON). Onboard a new build with `development/scripts/derive_game_profile.py` (scaffolds a profile from that build's `param.sfo`; fill the 5 RVAs from its binary) → `--validate` → `--merge` → deploy with `--deploy-game-profiles` (included in `--deploy-full`). No plugin recompile. Helpers live in `tools/game_profiles.py`; see the KB page [version-agnostic-game-profiles](../.agent/llm-wiki-knowledge-base/version-agnostic-game-profiles.md). The pipeline also now warns when a source beatmap's major version is outside the known set {2,3,4}.
 
 ## v0.5343 Highlights
 
@@ -124,6 +128,7 @@ python3 tools/full_custom_song_pipeline.py \
 | `--deploy-pack-modes` | Build-if-missing + deploy pack mode bundles + merged catalog |
 | `--deploy-plugin` | Build + deploy the GoldHEN plugin and ensure the `plugins.ini` entry |
 | `--deploy-features` | Deploy `features.json` (runtime feature flags) to PS4 |
+| `--deploy-game-profiles` | Deploy `game_profiles.json` (per-build IL2CPP offset profiles) to PS4 (also included in `--deploy-full`) |
 | `--verify-ps4` | Run post-deploy PS4 validation (redirects match, targets exist, pack+catalog pair) |
 | `--no-verify-ps4` | Skip automatic post-deploy validation |
 | `--deploy-plugin` | Build + deploy plugin PRX |
